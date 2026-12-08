@@ -45,7 +45,6 @@ fun SliderMMD(
                 modifier = Modifier
                     .size(18.dp)
                     .background(thumbBgColor, CircleShape)
-                    .border(BorderStroke(2.dp, Color.White), CircleShape)
             )
         },
         track = { sliderState ->

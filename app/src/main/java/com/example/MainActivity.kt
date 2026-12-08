@@ -28,7 +28,9 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.changedToUp
@@ -36,10 +38,9 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.VolumeMute
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.vectorResource
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -56,25 +57,31 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.Lato
 import com.mudita.mmd.components.slider.SliderMMD
-import coil.compose.AsyncImage
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.unit.IntSize
 import java.lang.ref.WeakReference
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
     private val viewModel: RadioPlayerViewModel by viewModels()
@@ -118,6 +125,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        RadioPlaybackRepository.setUiInForeground(true)
+    }
+
+    override fun onStop() {
+        RadioPlaybackRepository.setUiInForeground(false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
         try {
             unregisterReceiver(hardCloseReceiver)
@@ -141,13 +158,37 @@ fun NtsRadioPlayerScreen(
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { /* Playback proceeds regardless; permission enables lockscreen/shade controls on Android 13+ */ }
+    )
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val isGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!isGranted && !RadioPlaybackRepository.hasAskedNotificationPermission(context)) {
+                RadioPlaybackRepository.markNotificationPermissionAsked(context)
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
     val vibrator = remember {
         context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as? android.os.Vibrator
     }
     val configuration = LocalConfiguration.current
-    val density = LocalDensity.current.density
+    val composeDensity = LocalDensity.current
+    val density = composeDensity.density
     val screenWidthPx = configuration.screenWidthDp * density
     val screenHeightPx = configuration.screenHeightDp * density
+
+    val cardHeightPx = with(composeDensity) { 68.dp.roundToPx() }
+    val cardGapPx = with(composeDensity) { 8.dp.roundToPx() }
+    val cardBorderPx = kotlin.math.ceil(with(composeDensity) { 2.dp.toPx() }).toInt().coerceAtLeast(1)
+    val pagerHeightPx = 4 * cardHeightPx + 3 * cardGapPx
+    val playerShiftUpDp = with(composeDensity) { 20.sp.toDp() }
+    val refreshIconOffsetY = -(playerShiftUpDp / 4f)
 
     val is480x800 = (screenWidthPx.toInt() == 480 && screenHeightPx.toInt() == 800) ||
                     (screenWidthPx.toInt() == 800 && screenHeightPx.toInt() == 480) ||
@@ -157,9 +198,9 @@ fun NtsRadioPlayerScreen(
     val itemsPerPage = 4
     val totalPages = (viewModel.mixtapes.size + itemsPerPage - 1) / itemsPerPage
 
-    val currentItem by viewModel.currentItem.collectAsState()
-    val playerState by viewModel.playerState.collectAsState()
-    val liveChannels by viewModel.liveChannels.collectAsState()
+    val currentItem by viewModel.currentItem.collectAsStateWithLifecycle()
+    val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val liveChannels by viewModel.liveChannels.collectAsStateWithLifecycle()
 
     val initialTabAndPage = remember(currentItem?.id) {
         val current = currentItem
@@ -280,6 +321,63 @@ fun NtsRadioPlayerScreen(
         )
     }
 
+    val refreshCoroutineScope = rememberCoroutineScope()
+    var localRefreshing by remember { mutableStateOf(false) }
+    var refreshHideJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    val pullToRefreshModifier = Modifier.pointerInput(isCardPressed) {
+        if (!isCardPressed) {
+            var totalDragY = 0f
+            detectVerticalDragGestures(
+                onDragStart = {
+                    totalDragY = 0f
+                },
+            onDragEnd = {
+                if (totalDragY > 120f) {
+                    localRefreshing = true
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            vibrator?.vibrate(
+                                android.os.VibrationEffect.createOneShot(
+                                    100,
+                                    android.os.VibrationEffect.DEFAULT_AMPLITUDE
+                                )
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            vibrator?.vibrate(100)
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                    viewModel.refreshAllMetadata(force = true)
+                    refreshHideJob?.cancel()
+                    refreshHideJob = refreshCoroutineScope.launch {
+                        val startTime = System.currentTimeMillis()
+                        // Ensure the sync icon is displayed for a minimum of 1 second
+                        kotlinx.coroutines.delay(1000)
+                        // Continue displaying up to a maximum of 3 seconds if the viewModel is still refreshing
+                        while (System.currentTimeMillis() - startTime < 3000 && viewModel.isRefreshing.value) {
+                            kotlinx.coroutines.delay(100)
+                        }
+                        localRefreshing = false
+                    }
+                }
+                totalDragY = 0f
+            },
+            onDragCancel = {
+                totalDragY = 0f
+            },
+                onVerticalDrag = { change, dragAmount ->
+                    if (dragAmount > 0 || totalDragY > 0) {
+                        change.consume()
+                        totalDragY += dragAmount
+                    }
+                }
+            )
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -303,7 +401,6 @@ fun NtsRadioPlayerScreen(
                 var totalDragX by remember { mutableStateOf(0f) }
                 var hasSwipedInThisDrag by remember { mutableStateOf(false) }
                 val coroutineScope = rememberCoroutineScope()
-                var localRefreshing by remember { mutableStateOf(false) }
 
                 Column(
                     modifier = Modifier.fillMaxSize(),
@@ -317,92 +414,51 @@ fun NtsRadioPlayerScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .then(
-                                if (isCardPressed) Modifier.fillMaxHeight() else Modifier.height(296.dp)
+                                if (isCardPressed) Modifier.fillMaxHeight() else Modifier.exactHeightPx(pagerHeightPx)
                             )
-                            .pointerInput(pagerState, liveChannels.size) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = {
-                                        totalDragX = 0f
-                                        hasSwipedInThisDrag = false
-                                    },
-                                    onDragEnd = {},
-                                    onDragCancel = {},
-                                    onHorizontalDrag = { change, dragAmount ->
-                                        change.consume()
-                                        if (!hasSwipedInThisDrag) {
-                                            totalDragX += dragAmount
-                                            val threshold = 100f
-                                            if (totalDragX > threshold) {
-                                                if (pagerState.currentPage > 0) {
-                                                    coroutineScope.launch {
-                                                        pagerState.scrollToPage(pagerState.currentPage - 1)
-                                                    }
-                                                } else {
-                                                    coroutineScope.launch {
-                                                        pagerState.scrollToPage(liveChannels.size - 1)
-                                                    }
-                                                }
-                                                hasSwipedInThisDrag = true
-                                            } else if (totalDragX < -threshold) {
-                                                if (pagerState.currentPage < liveChannels.size - 1) {
-                                                    coroutineScope.launch {
-                                                        pagerState.scrollToPage(pagerState.currentPage + 1)
-                                                    }
-                                                } else {
-                                                    coroutineScope.launch {
-                                                        pagerState.scrollToPage(0)
-                                                    }
-                                                }
-                                                hasSwipedInThisDrag = true
-                                            }
-                                        }
-                                    }
-                                )
-                            }
-                            .pointerInput(Unit) {
-                                var totalDragY = 0f
-                                detectVerticalDragGestures(
-                                    onDragStart = {
-                                        totalDragY = 0f
-                                    },
-                                    onDragEnd = {
-                                        if (totalDragY > 120f) {
-                                            localRefreshing = true
-                                            try {
-                                                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                                    vibrator?.vibrate(android.os.VibrationEffect.createOneShot(100, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
-                                                } else {
-                                                    @Suppress("DEPRECATION")
-                                                    vibrator?.vibrate(100)
-                                                }
-                                            } catch (e: Exception) {
-                                                e.printStackTrace()
-                                            }
-                                            viewModel.refreshLiveMetadata(force = true)
-                                            coroutineScope.launch {
-                                                val startTime = System.currentTimeMillis()
-                                                // Ensure the sync icon is displayed for a minimum of 1 second
-                                                kotlinx.coroutines.delay(1000)
-                                                // Continue displaying up to a maximum of 3 seconds if the viewModel is still refreshing
-                                                while (System.currentTimeMillis() - startTime < 3000 && viewModel.isRefreshing.value) {
-                                                    kotlinx.coroutines.delay(100)
-                                                }
-                                                localRefreshing = false
-                                            }
-                                        }
-                                        totalDragY = 0f
-                                    },
-                                    onDragCancel = {
-                                        totalDragY = 0f
-                                    },
-                                    onVerticalDrag = { change, dragAmount ->
-                                        if (dragAmount > 0 || totalDragY > 0) {
+                            .pointerInput(pagerState, liveChannels.size, isCardPressed) {
+                                if (!isCardPressed) {
+                                    detectHorizontalDragGestures(
+                                        onDragStart = {
+                                            totalDragX = 0f
+                                            hasSwipedInThisDrag = false
+                                        },
+                                        onDragEnd = {},
+                                        onDragCancel = {},
+                                        onHorizontalDrag = { change, dragAmount ->
                                             change.consume()
-                                            totalDragY += dragAmount
+                                            if (!hasSwipedInThisDrag) {
+                                                totalDragX += dragAmount
+                                                val threshold = 100f
+                                                if (totalDragX > threshold) {
+                                                    if (pagerState.currentPage > 0) {
+                                                        coroutineScope.launch {
+                                                            pagerState.scrollToPage(pagerState.currentPage - 1)
+                                                        }
+                                                    } else {
+                                                        coroutineScope.launch {
+                                                            pagerState.scrollToPage(liveChannels.size - 1)
+                                                        }
+                                                    }
+                                                    hasSwipedInThisDrag = true
+                                                } else if (totalDragX < -threshold) {
+                                                    if (pagerState.currentPage < liveChannels.size - 1) {
+                                                        coroutineScope.launch {
+                                                            pagerState.scrollToPage(pagerState.currentPage + 1)
+                                                        }
+                                                    } else {
+                                                        coroutineScope.launch {
+                                                            pagerState.scrollToPage(0)
+                                                        }
+                                                    }
+                                                    hasSwipedInThisDrag = true
+                                                }
+                                            }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
+                            .then(pullToRefreshModifier)
                     ) { page ->
                         val channel = liveChannels[page]
                         val isSelected = currentItem?.id == channel.id
@@ -423,6 +479,9 @@ fun NtsRadioPlayerScreen(
                                 isPlaying = isPlaying,
                                 isLoading = isLoading,
                                 isPressed = isCardPressed,
+                                pagerHeightPx = pagerHeightPx,
+                                cardHeightPx = cardHeightPx,
+                                cardBorderPx = cardBorderPx,
                                 onPressedChanged = { isCardPressed = it },
                                 onClick = {
                                     if (channel.title == "..." || 
@@ -495,10 +554,11 @@ fun NtsRadioPlayerScreen(
                             ) {
                                 if (localRefreshing) {
                                     Icon(
-                                        imageVector = Icons.Default.Sync,
+                                        imageVector = ImageVector.vectorResource(R.drawable.ic_sync),
                                         contentDescription = "Refreshing",
                                         tint = Color.Black,
                                         modifier = Modifier
+                                            .offset(y = refreshIconOffsetY)
                                             .size(32.dp)
                                     )
                                 }
@@ -523,7 +583,7 @@ fun NtsRadioPlayerScreen(
                         verticalAlignment = Alignment.Top,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(296.dp)
+                            .exactHeightPx(pagerHeightPx)
                             .pointerInput(mixtapePagerState, totalPages) {
                                 detectHorizontalDragGestures(
                                     onDragStart = {
@@ -564,6 +624,7 @@ fun NtsRadioPlayerScreen(
                                     }
                                 )
                             }
+                            .then(pullToRefreshModifier)
                     ) { pageIndex ->
                         val startIndex = pageIndex * itemsPerPage
                         val endIndex = minOf(startIndex + itemsPerPage, viewModel.mixtapes.size)
@@ -572,10 +633,12 @@ fun NtsRadioPlayerScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .wrapContentHeight(),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .wrapContentHeight()
                         ) {
-                            pageItems.forEach { mixtape ->
+                            pageItems.forEachIndexed { idx, mixtape ->
+                                if (idx > 0) {
+                                    Spacer(modifier = Modifier.exactHeightPx(cardGapPx))
+                                }
                                 val isSelected = currentItem?.id == mixtape.id
                                 val isPlaying = isSelected && playerState == PlayerState.Playing
                                 val isLoading = isSelected && playerState == PlayerState.Loading
@@ -585,6 +648,7 @@ fun NtsRadioPlayerScreen(
                                     isSelected = isSelected,
                                     isPlaying = isPlaying,
                                     isLoading = isLoading,
+                                    cardHeightPx = cardHeightPx,
                                     onClick = {
                                         if (isSelected) {
                                             viewModel.togglePlayPause()
@@ -641,14 +705,23 @@ fun NtsRadioPlayerScreen(
                             }
                         }
 
-                        // 2. Lower Half: empty space matching layout symmetry
+                        // 2. Lower Half: sync refreshing icon
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
                             contentAlignment = Alignment.Center
                         ) {
-                            // Empty space matching layout symmetry
+                            if (localRefreshing) {
+                                Icon(
+                                    imageVector = ImageVector.vectorResource(R.drawable.ic_sync),
+                                    contentDescription = "Refreshing",
+                                    tint = Color.Black,
+                                    modifier = Modifier
+                                        .offset(y = refreshIconOffsetY)
+                                        .size(32.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -796,19 +869,21 @@ fun LiveChannelCard(
     isPlaying: Boolean,
     isLoading: Boolean,
     isPressed: Boolean = false,
+    pagerHeightPx: Int,
+    cardHeightPx: Int,
+    cardBorderPx: Int,
     onPressedChanged: (Boolean) -> Unit = {},
     onClick: () -> Unit
 ) {
     val cardBgColor = Color.White
     val cardContentColor = Color.Black
     val currentOnClick by rememberUpdatedState(onClick)
-    val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val vibrator = remember(context) {
         context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as? android.os.Vibrator
     }
-    var displayedText by remember(channel.subtitle) { mutableStateOf(channel.subtitle) }
-    var isTextTruncated by remember(channel.subtitle) { mutableStateOf(false) }
+    var isTextTruncated by remember(channel.subtitle, channel.title) { mutableStateOf(false) }
+    val currentIsTextTruncated by rememberUpdatedState(isTextTruncated)
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -820,45 +895,112 @@ fun LiveChannelCard(
         modifier = Modifier
             .fillMaxWidth()
             .then(
-                if (isPressed) Modifier.fillMaxHeight() else Modifier.height(296.dp)
+                if (isPressed) Modifier.fillMaxHeight() else Modifier.exactHeightPx(pagerHeightPx)
             )
-            .pointerInput(isTextTruncated) {
-                detectTapGestures(
-                    onDoubleTap = { currentOnClick() },
-                    onPress = {
-                        if (isTextTruncated) {
-                            val pressJob = coroutineScope.launch {
-                                delay(150)
-                                onPressedChanged(true)
-                                vibrator?.let { v ->
-                                    if (v.hasVibrator()) {
-                                        try {
-                                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                                                v.vibrate(
-                                                    android.os.VibrationEffect.createOneShot(
-                                                        50,
-                                                        android.os.VibrationEffect.DEFAULT_AMPLITUDE
-                                                    )
-                                                )
-                                            } else {
-                                                @Suppress("DEPRECATION")
-                                                v.vibrate(50)
-                                            }
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("Vibration", "Failed to vibrate", e)
-                                        }
-                                    }
-                                }
+            .pointerInput(channel.id) {
+                var lastTapUpTimeMs = 0L
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = true, pass = PointerEventPass.Main)
+                    val downTimeMs = android.os.SystemClock.uptimeMillis()
+                    var holdActivated = false
+                    var releasedAsCleanTap = false
+
+                    if (currentIsTextTruncated) {
+                        val holdDeadline = downTimeMs + 150L
+                        var aborted = false
+                        while (!aborted) {
+                            val remaining = holdDeadline - android.os.SystemClock.uptimeMillis()
+                            if (remaining <= 0L) {
+                                holdActivated = true
+                                break
                             }
-                            try {
-                                awaitRelease()
-                            } finally {
-                                pressJob.cancel()
-                                onPressedChanged(false)
+                            val event = withTimeoutOrNull(remaining) {
+                                awaitPointerEvent(PointerEventPass.Final)
+                            }
+                            if (event == null) {
+                                holdActivated = true
+                                break
+                            }
+                            val anyPressed = event.changes.any { it.pressed }
+                            val consumedByOther = event.changes.any { it.isConsumed }
+                            if (!anyPressed) {
+                                if (!consumedByOther &&
+                                    event.changes.all {
+                                        (it.position - down.position).getDistance() <= viewConfiguration.touchSlop * 2f
+                                    }
+                                ) {
+                                    releasedAsCleanTap = true
+                                }
+                                aborted = true
+                            } else if (consumedByOther) {
+                                aborted = true
+                            }
+                        }
+                    } else {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Final)
+                            val anyPressed = event.changes.any { it.pressed }
+                            val consumedByOther = event.changes.any { it.isConsumed }
+                            if (!anyPressed) {
+                                if (!consumedByOther &&
+                                    android.os.SystemClock.uptimeMillis() - downTimeMs < viewConfiguration.longPressTimeoutMillis &&
+                                    event.changes.all {
+                                        (it.position - down.position).getDistance() <= viewConfiguration.touchSlop * 2f
+                                    }
+                                ) {
+                                    releasedAsCleanTap = true
+                                }
+                                break
+                            }
+                            if (consumedByOther) {
+                                break
                             }
                         }
                     }
-                )
+
+                    if (holdActivated) {
+                        lastTapUpTimeMs = 0L
+                        try {
+                            onPressedChanged(true)
+                            vibrator?.let { v ->
+                                if (v.hasVibrator()) {
+                                    try {
+                                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                                            v.vibrate(
+                                                android.os.VibrationEffect.createOneShot(
+                                                    50,
+                                                    android.os.VibrationEffect.DEFAULT_AMPLITUDE
+                                                )
+                                            )
+                                        } else {
+                                            @Suppress("DEPRECATION")
+                                            v.vibrate(50)
+                                        }
+                                    } catch (e: Exception) {
+                                        android.util.Log.e("Vibration", "Failed to vibrate", e)
+                                    }
+                                }
+                            }
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                event.changes.forEach { it.consume() }
+                                if (event.changes.none { it.pressed }) {
+                                    break
+                                }
+                            }
+                        } finally {
+                            onPressedChanged(false)
+                        }
+                    } else if (releasedAsCleanTap) {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - lastTapUpTimeMs <= viewConfiguration.doubleTapTimeoutMillis) {
+                            lastTapUpTimeMs = 0L
+                            currentOnClick()
+                        } else {
+                            lastTapUpTimeMs = now
+                        }
+                    }
+                }
             }
             .testTag("live_channel_card_${channel.id}")
     ) {
@@ -868,19 +1010,16 @@ fun LiveChannelCard(
             Column(
                 modifier = Modifier.fillMaxSize()
             ) {
-                // Top Row: EXACTLY same layout, structure and dimensions as MixtapeListItem's Row
-                Row(
+                // Top header: minimum 68.dp matching MixtapeListItem, expands when title wraps to 2 lines
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(68.dp)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .heightIn(min = 68.dp)
+                        .padding(start = 20.dp, end = 58.dp, top = 14.dp, bottom = 14.dp),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    // Left side details (pushed by play button to occupy full remaining width)
                     Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(start = 8.dp, end = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.Center
                     ) {
                         Text(
@@ -895,146 +1034,60 @@ fun LiveChannelCard(
                         Text(
                             text = channel.title,
                             fontSize = 18.sp,
+                            lineHeight = 22.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = Lato,
                             color = Color.Black,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-
-                    // Right side play button Box: EXACTLY matching MixtapeListItem down to the pixel
-                    Box(
-                        modifier = Modifier
-                            .width(36.dp)
-                            .height(48.dp)
-                            .noRippleClickable { onClick() }
-                            .testTag("live_channel_play_pause_button_${channel.id}"),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .offset(x = (-6).dp)
-                                .size(26.dp)
-                                .border(BorderStroke(1.2.dp, cardContentColor), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (isLoading) {
-                               Icon(
-                                   imageVector = Icons.Default.Sync,
-                                   contentDescription = "Loading",
-                                   tint = cardContentColor,
-                                   modifier = Modifier.size(14.dp)
-                               )
-                            } else if (isPlaying) {
-                                // Small Stop symbol (square)
-                                Box(
-                                    modifier = Modifier
-                                        .size(9.dp)
-                                        .background(cardContentColor)
-                                )
-                            } else {
-                                // Small Play symbol
-                                Canvas(modifier = Modifier.size(9.dp)) {
-                                    val path = Path().apply {
-                                        moveTo(1.5.dp.toPx(), 0f)
-                                        lineTo(1.5.dp.toPx(), size.height)
-                                        lineTo(size.width, size.height / 2f)
-                                        close()
-                                    }
-                                    drawPath(path = path, color = cardContentColor)
-                                }
-                            }
-                        }
-                    }
                 }
                 if (!isPressed) {
-                    // Subtitle Description and Footer below the top 68.dp Row
-                    // 1. Body Area: height 161.dp, with horizontal padding of 20.dp
-                    Box(
+                    // Subtitle Description and Footer below the top header.
+                    // 1. Body Area uses remaining card height so a 2-line title cleanly cuts into the blurb.
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(161.dp)
-                            .padding(horizontal = 20.dp),
+                            .weight(1f)
+                            .padding(start = 20.dp, end = 20.dp, bottom = 9.dp),
                         contentAlignment = Alignment.TopStart
                     ) {
+                        val density = LocalDensity.current
+                        val availableHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(0f) }
+                        val lineHeightPx = with(density) { 17.sp.toPx().coerceAtLeast(1f) }
+                        val computedMaxLines = (availableHeightPx / lineHeightPx).toInt().coerceAtLeast(1)
                         Text(
-                            text = displayedText,
+                            text = channel.subtitle,
                             fontSize = 13.sp,
                             color = Color.Black,
                             fontFamily = Lato,
                             lineHeight = 17.sp,
-                            maxLines = 8,
-                            overflow = TextOverflow.Clip,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(152.dp),
+                            maxLines = computedMaxLines,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxSize(),
                             onTextLayout = { textLayoutResult ->
-                                val maxHeight = textLayoutResult.size.height
-                                if (maxHeight >= 100 && !isPressed && displayedText == channel.subtitle) {
-                                    var lastVisibleLine = -1
-                                    for (i in 0 until textLayoutResult.lineCount) {
-                                        if (textLayoutResult.getLineBottom(i) <= maxHeight + 2f) {
-                                            lastVisibleLine = i
-                                        } else {
-                                            break
-                                        }
-                                    }
-                                    if (lastVisibleLine < 0) {
-                                        lastVisibleLine = 0
-                                    }
-
-                                    val lastCharIndex = textLayoutResult.getLineEnd(lastVisibleLine).coerceAtMost(channel.subtitle.length)
-                                    val hasOverflow = channel.subtitle.substring(lastCharIndex).trim().isNotEmpty()
-                                    if (hasOverflow) {
-                                        isTextTruncated = true
-                                        val lineStart = textLayoutResult.getLineStart(lastVisibleLine)
-                                        val lineLength = lastCharIndex - lineStart
-                                        val lineRight = textLayoutResult.getLineRight(lastVisibleLine)
-                                        val lineLeft = textLayoutResult.getLineLeft(lastVisibleLine)
-                                        
-                                        val avgCharWidth = if (lineLength > 0) {
-                                            (lineRight - lineLeft) / lineLength
-                                        } else {
-                                            10f
-                                        }
-                                        // " HOLD TO EXPAND" is 15 characters.
-                                        // Since they are uppercase and wider, we use 27 average characters for a safe and accurate fit.
-                                        val targetWidth = 27f * avgCharWidth
-                                        var cutIndex = lastCharIndex
-                                        while (cutIndex > lineStart) {
-                                            val charPos = textLayoutResult.getHorizontalPosition(cutIndex, true)
-                                            val remainingWidth = textLayoutResult.size.width.toFloat() - charPos
-                                            if (remainingWidth >= targetWidth) {
-                                                break
-                                            }
-                                            cutIndex--
-                                        }
-                                        val baseText = channel.subtitle.substring(0, cutIndex).trimEnd { it.isWhitespace() || it in ".,!?;:-" }
-                                        displayedText = "$baseText HOLD\u00A0TO\u00A0EXPAND"
-                                    } else {
-                                        isTextTruncated = false
-                                        displayedText = channel.subtitle
-                                    }
+                                if (!isPressed && textLayoutResult.lineCount > 0) {
+                                    isTextTruncated = textLayoutResult.hasVisualOverflow
                                 }
                             }
                         )
                     }
 
-                    // 2. Solid line divider of same thickness as outer card border (2.dp)
-                    HorizontalDivider(
-                        thickness = 2.dp,
-                        color = Color.Black,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                    )
-
-                    // 3. Bottom Area: height 65.dp
+                    // 2. Solid line aligned to the exact pixel with the horizontal top border of the 4th mixtape card
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(65.dp)
+                            .padding(horizontal = 20.dp)
+                            .exactHeightPx(cardBorderPx)
+                            .background(Color.Black)
+                    )
+
+                    // 3. Bottom Area: exact remaining height of the 4th mixtape card below its top border
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .exactHeightPx((cardHeightPx - cardBorderPx).coerceAtLeast(1))
                             .padding(horizontal = 20.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -1088,6 +1141,61 @@ fun LiveChannelCard(
                     }
                 }
             }
+
+            // Pinned Row matching MixtapeListItem's exact cardHeightPx and 12.dp horizontal padding
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .exactHeightPx(cardHeightPx)
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(modifier = Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(48.dp)
+                        .noRippleClickable { onClick() }
+                        .testTag("live_channel_play_pause_button_${channel.id}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .offset(x = (-6).dp)
+                            .size(26.dp)
+                            .border(BorderStroke(1.2.dp, cardContentColor), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isLoading) {
+                            Icon(
+                                imageVector = ImageVector.vectorResource(R.drawable.ic_sync),
+                                contentDescription = "Loading",
+                                tint = cardContentColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else if (isPlaying) {
+                            // Small Stop symbol (square)
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .background(cardContentColor)
+                            )
+                        } else {
+                            // Small Play symbol
+                            Canvas(modifier = Modifier.size(9.dp)) {
+                                val path = Path().apply {
+                                    moveTo(1.5.dp.toPx(), 0f)
+                                    lineTo(1.5.dp.toPx(), size.height)
+                                    lineTo(size.width, size.height / 2f)
+                                    close()
+                                }
+                                drawPath(path = path, color = cardContentColor)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1098,6 +1206,7 @@ fun MixtapeListItem(
     isSelected: Boolean,
     isPlaying: Boolean,
     isLoading: Boolean,
+    cardHeightPx: Int,
     onClick: () -> Unit
 ) {
     val cardBg = Color.White
@@ -1114,7 +1223,7 @@ fun MixtapeListItem(
         border = borderStroke,
         modifier = Modifier
             .fillMaxWidth()
-            .height(68.dp)
+            .exactHeightPx(cardHeightPx)
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { currentOnClick() }
@@ -1180,7 +1289,7 @@ fun MixtapeListItem(
                 ) {
                     if (isLoading) {
                         Icon(
-                            imageVector = Icons.Default.Sync,
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_sync),
                             contentDescription = "Loading",
                             tint = cardText,
                             modifier = Modifier.size(14.dp)
@@ -1220,7 +1329,71 @@ fun PersistentBottomPlayer(
     playerState: PlayerState,
     swipeModifier: Modifier = Modifier
 ) {
-    val volume by viewModel.volume.collectAsState()
+    val volume by viewModel.volume.collectAsStateWithLifecycle()
+    val currentMixtapeShowTitle by viewModel.currentMixtapeShowTitle.collectAsStateWithLifecycle()
+    val density = LocalDensity.current
+    val baseTextStyle = LocalTextStyle.current
+    val primaryTextStyle = remember(baseTextStyle) {
+        baseTextStyle.merge(
+            TextStyle(
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = Lato,
+                color = Color.Black,
+                lineHeight = 20.sp
+            )
+        )
+    }
+    val secondaryTextStyle = remember(baseTextStyle) {
+        baseTextStyle.merge(
+            TextStyle(
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Normal,
+                fontFamily = Lato,
+                color = Color.Black,
+                lineHeight = 20.sp
+            )
+        )
+    }
+    val textMeasurer = rememberTextMeasurer()
+    val textGapPx = with(density) { 3.dp.roundToPx() }
+    val primaryLineHeightPx = remember(density, primaryTextStyle) {
+        textMeasurer.measure(
+            text = AnnotatedString("Égyp()"),
+            style = primaryTextStyle,
+            maxLines = 1,
+            softWrap = false
+        ).size.height
+    }
+    val secondaryOneLineHeightPx = remember(density, secondaryTextStyle) {
+        textMeasurer.measure(
+            text = AnnotatedString("Égyp()"),
+            style = secondaryTextStyle,
+            maxLines = 1
+        ).size.height
+    }
+    val secondaryTwoLinesHeightPx = remember(density, secondaryTextStyle) {
+        textMeasurer.measure(
+            text = AnnotatedString("Égyp()\nÉgyp()"),
+            style = secondaryTextStyle,
+            maxLines = 2
+        ).size.height
+    }
+    val twoLineBlockHeightPx = primaryLineHeightPx + textGapPx + secondaryOneLineHeightPx
+    val threeLineBlockHeightPx = primaryLineHeightPx + textGapPx + secondaryTwoLinesHeightPx + 2
+
+    val displayTitle = currentItem?.title ?: "No stream cued"
+    val subtitleSuffix = if (playerState == PlayerState.Loading) " (BUFFERING)" else ""
+    val primaryLine = if (currentItem?.isLive == true) {
+        "Channel ${currentItem.id}$subtitleSuffix"
+    } else {
+        displayTitle + subtitleSuffix
+    }
+    val secondaryLine = when {
+        currentItem == null -> ""
+        currentItem.isLive -> currentItem.title
+        else -> currentMixtapeShowTitle.orEmpty()
+    }
 
     Column(
         modifier = Modifier
@@ -1232,97 +1405,77 @@ fun PersistentBottomPlayer(
                 .fillMaxWidth()
                 .padding(start = 0.dp, end = 0.dp, top = 0.dp, bottom = 10.dp)
         ) {
-            // Stream title and Play/Pause Control row
+            // Stream title and Play/Pause Control row (exact measured 3-line height keeps volume slider fixed and text/button shifted up)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .exactHeightPx(threeLineBlockHeightPx)
                     .then(swipeModifier),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.Center
+                    verticalArrangement = Arrangement.Top
                 ) {
-                    val displayTitle = currentItem?.title ?: "No stream cued"
-                    val subtitleSuffix = if (playerState == PlayerState.Loading) " (BUFFERING...)" else ""
-                    
-                    if (currentItem?.isLive == true) {
-                        // Live broadcast: only show/mixtape title text going up to two lines
-                        Text(
-                            text = displayTitle + subtitleSuffix,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = Lato,
-                            color = Color.Black,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            lineHeight = 20.sp
-                        )
-                    } else {
-                        // Infinite mixtape:
-                        // First line says 'Infinite Mixtape'
-                        Text(
-                            text = "Infinite Mixtape",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = Lato,
-                            color = Color.Black,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            lineHeight = 20.sp
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        // Second line says the name of the mixtape
-                        Text(
-                            text = displayTitle + subtitleSuffix,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = Lato,
-                            color = Color.Black,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            lineHeight = 20.sp
-                        )
-                    }
+                    Text(
+                        text = primaryLine,
+                        style = primaryTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.exactHeightPx(textGapPx))
+                    Text(
+                        text = secondaryLine,
+                        style = secondaryTextStyle,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
 
                 Spacer(modifier = Modifier.width(12.dp))
 
-                // Play/Pause Action Sphere
+                // Play/Pause Action Sphere aligned with the top two lines of text
                 Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .background(Color.White, CircleShape)
-                        .border(BorderStroke(1.2.dp, Color.Black), CircleShape)
-                        .clip(CircleShape)
-                        .noRippleClickable { viewModel.togglePlayPause() }
-                        .testTag("bottom_player_play_pause"),
+                    modifier = Modifier.exactHeightPx(twoLineBlockHeightPx),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (playerState == PlayerState.Playing) {
-                        // Small Stop symbol (square)
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .background(Color.Black)
-                        )
-                    } else if (playerState == PlayerState.Loading) {
-                        Icon(
-                            imageVector = Icons.Default.Sync,
-                            contentDescription = "Syncing",
-                            tint = Color.Black,
-                            modifier = Modifier
-                                .size(16.dp)
-                        )
-                    } else {
-                        Canvas(modifier = Modifier.size(10.dp)) {
-                            val path = Path().apply {
-                                moveTo(2.dp.toPx(), 0f)
-                                lineTo(2.dp.toPx(), size.height)
-                                lineTo(size.width, size.height / 2f)
-                                close()
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .background(Color.White, CircleShape)
+                            .border(BorderStroke(1.2.dp, Color.Black), CircleShape)
+                            .clip(CircleShape)
+                            .noRippleClickable { viewModel.togglePlayPause() }
+                            .testTag("bottom_player_play_pause"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (playerState == PlayerState.Playing) {
+                            // Small Stop symbol (square)
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .background(Color.Black)
+                            )
+                        } else if (playerState == PlayerState.Loading) {
+                            Icon(
+                                imageVector = ImageVector.vectorResource(R.drawable.ic_sync),
+                                contentDescription = "Syncing",
+                                tint = Color.Black,
+                                modifier = Modifier
+                                    .size(16.dp)
+                            )
+                        } else {
+                            Canvas(modifier = Modifier.size(10.dp)) {
+                                val path = Path().apply {
+                                    moveTo(2.dp.toPx(), 0f)
+                                    lineTo(2.dp.toPx(), size.height)
+                                    lineTo(size.width, size.height / 2f)
+                                    close()
+                                }
+                                drawPath(path = path, color = Color.Black)
                             }
-                            drawPath(path = path, color = Color.Black)
                         }
                     }
                 }
@@ -1336,7 +1489,7 @@ fun PersistentBottomPlayer(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = if (volume > 0f) Icons.Rounded.VolumeUp else Icons.Rounded.VolumeMute,
+                    imageVector = ImageVector.vectorResource(if (volume > 0f) R.drawable.ic_volume_up else R.drawable.ic_volume_mute),
                     contentDescription = "Volume",
                     tint = Color.Black,
                     modifier = Modifier
@@ -1391,13 +1544,13 @@ fun MuditaBottomNavigation(
                 onClick = { onTabSelected(0) }
             )
             BottomNavItem(
-                icon = Icons.Default.Sync,
+                icon = ImageVector.vectorResource(R.drawable.ic_sync),
                 label = "Mixtapes",
                 isSelected = selectedTab == 1,
                 onClick = { onTabSelected(1) }
             )
             BottomNavItem(
-                icon = Icons.Rounded.VolumeUp,
+                icon = ImageVector.vectorResource(R.drawable.ic_volume_up),
                 label = "Mute",
                 isSelected = false,
                 onClick = { /* Simulated secondary function */ }
@@ -1490,7 +1643,27 @@ fun MixtapeIcon(
         null
     }
 
-    if (mixtape.imageUrl != null) {
+    val localImageRes = when (id) {
+        3 -> R.drawable.img_poolside
+        4 -> R.drawable.img_slow_focus
+        5 -> R.drawable.img_low_key
+        6 -> R.drawable.img_memory_lane
+        7 -> R.drawable.img_four_to_the_floor
+        8 -> R.drawable.img_island_time
+        9 -> R.drawable.img_the_tube
+        10 -> R.drawable.img_sheet_music
+        11 -> R.drawable.img_feelings
+        12 -> R.drawable.img_expansions
+        13 -> R.drawable.img_rap_house
+        14 -> R.drawable.img_labyrinth
+        15 -> R.drawable.img_sweat
+        16 -> R.drawable.img_otaku
+        17 -> R.drawable.img_the_pit
+        18 -> R.drawable.img_field_recordings
+        else -> null
+    }
+
+    if (localImageRes != null) {
         Box(
             modifier = modifier
                 .background(bgColor, RoundedCornerShape(8.dp))
@@ -1498,56 +1671,19 @@ fun MixtapeIcon(
                 .clip(RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
-                model = mixtape.imageUrl,
+            Image(
+                painter = painterResource(id = localImageRes),
                 contentDescription = mixtape.title,
                 colorFilter = invertColorFilter,
                 modifier = Modifier.fillMaxSize()
             )
         }
     } else {
-        val fallbackImageRes = when (id) {
-            3 -> R.drawable.img_poolside
-            4 -> R.drawable.img_slow_focus
-            5 -> R.drawable.img_low_key
-            6 -> R.drawable.img_memory_lane
-            7 -> R.drawable.img_four_to_the_floor
-            8 -> R.drawable.img_island_time
-            9 -> R.drawable.img_the_tube
-            10 -> R.drawable.img_sheet_music
-            11 -> R.drawable.img_feelings
-            12 -> R.drawable.img_expansions
-            13 -> R.drawable.img_rap_house
-            14 -> R.drawable.img_labyrinth
-            15 -> R.drawable.img_sweat
-            16 -> R.drawable.img_otaku
-            17 -> R.drawable.img_the_pit
-            18 -> R.drawable.img_field_recordings
-            else -> null
-        }
-
-        if (fallbackImageRes != null) {
-            Box(
-                modifier = modifier
-                    .background(bgColor, RoundedCornerShape(8.dp))
-                    .border(1.2.dp, Color.Black, RoundedCornerShape(8.dp))
-                    .clip(RoundedCornerShape(8.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    painter = painterResource(id = fallbackImageRes),
-                    contentDescription = mixtape.title,
-                    colorFilter = invertColorFilter,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        } else {
-            Box(
-                modifier = modifier
-                    .background(bgColor, RoundedCornerShape(8.dp))
-                    .border(1.2.dp, Color.Black, RoundedCornerShape(8.dp))
-            )
-        }
+        Box(
+            modifier = modifier
+                .background(bgColor, RoundedCornerShape(8.dp))
+                .border(1.2.dp, Color.Black, RoundedCornerShape(8.dp))
+        )
     }
 }
 
@@ -1557,5 +1693,15 @@ fun Modifier.noRippleClickable(onClick: () -> Unit): Modifier = composed {
         indication = null,
         onClick = onClick
     )
+}
+
+private fun Modifier.exactHeightPx(heightPx: Int): Modifier = this.layout { measurable, constraints ->
+    val coercedHeight = heightPx.coerceIn(constraints.minHeight, constraints.maxHeight)
+    val placeable = measurable.measure(
+        constraints.copy(minHeight = coercedHeight, maxHeight = coercedHeight)
+    )
+    layout(placeable.width, coercedHeight) {
+        placeable.place(0, 0)
+    }
 }
 
